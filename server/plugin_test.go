@@ -192,3 +192,29 @@ func TestSetReminderPostPropsAddsRendererData(t *testing.T) {
 func TestReminderPostTypeFitsMattermostDatabaseColumn(t *testing.T) {
 	require.LessOrEqual(t, len(reminderPostType), 26)
 }
+
+func TestReminderAttachmentPreservesWebPostTypeAndUpdatesActions(t *testing.T) {
+	post := &model.Post{Type: reminderPostType}
+	reminder := &Reminder{
+		ID: "reminder-id", ActionToken: "private-token",
+		TargetUsers: []ReminderUser{{ID: "user-id", Username: "alice"}},
+	}
+	setReminderAttachment(post, reminder)
+	require.Equal(t, reminderPostType, post.Type)
+	require.NotNil(t, post.GetAction("acknowledge"))
+	require.NotNil(t, post.GetAction("complete"))
+
+	reminder.Acknowledgements = []Acknowledgement{{UserID: "user-id"}}
+	setReminderAttachment(post, reminder)
+	require.Nil(t, post.GetAction("acknowledge"))
+	require.NotNil(t, post.GetAction("complete"))
+
+	reminder.Completions = []Completion{{UserID: "user-id"}}
+	setReminderAttachment(post, reminder)
+	require.Nil(t, post.GetProps()[model.PostPropsAttachments])
+
+	reminder.Completions = nil
+	reminder.DeletedAt = 1
+	setReminderAttachment(post, reminder)
+	require.Nil(t, post.GetProps()[model.PostPropsAttachments])
+}

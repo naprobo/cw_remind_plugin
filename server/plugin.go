@@ -345,7 +345,7 @@ func (p *Plugin) handleStatusAction(w http.ResponseWriter, r *http.Request, stat
 		writeActionError(w, "確認リクエストを読み取れませんでした。")
 		return
 	}
-	if headerUserID := r.Header.Get("Mattermost-User-ID"); headerUserID != "" && headerUserID != action.UserId {
+	if r.Header.Get("Mattermost-User-ID") == "" || r.Header.Get("Mattermost-User-ID") != action.UserId {
 		writeActionError(w, "ユーザー情報を確認できませんでした。")
 		return
 	}
@@ -356,8 +356,13 @@ func (p *Plugin) handleStatusAction(w http.ResponseWriter, r *http.Request, stat
 		return
 	}
 	post, appErr := p.API.GetPost(action.PostId)
-	if appErr != nil || post.UserId != p.botUserID || post.ChannelId != action.ChannelId {
+	if appErr != nil || post == nil || post.UserId != p.botUserID || post.ChannelId != action.ChannelId ||
+		(post.Type == reminderPostType && post.GetProps()["reminder_id"] != reminderID) {
 		writeActionError(w, "この投稿を確認できませんでした。")
+		return
+	}
+	if err := p.requireChannelMember(action.ChannelId, action.UserId); err != nil {
+		writeActionError(w, "You are not a member of this channel.")
 		return
 	}
 	reminder, unchanged, err := p.setUserStatus(reminderID, token, action.UserId, action.ChannelId, status)
@@ -365,21 +370,15 @@ func (p *Plugin) handleStatusAction(w http.ResponseWriter, r *http.Request, stat
 		writeActionError(w, err.Error())
 		return
 	}
-	p.setReminderAttachment(post, reminder)
-	for _, reminderPost := range reminderPostRecords(reminder) {
-		if reminderPost.ID != post.Id {
-			p.updateReminderPost(reminderPost, reminder)
-		}
-	}
-	message := "対応済みとして記録しました。"
+	p.updateAllReminderPosts(reminder)
+	message := "Marked as handled."
 	if status == "acknowledged" {
-		message = "了解として記録しました。"
+		message = "Acknowledgement recorded."
 	}
 	if unchanged {
-		message = "状態はすでに記録されています。"
+		message = "Your response was already recorded."
 	}
 	_ = json.NewEncoder(w).Encode(&model.PostActionIntegrationResponse{
-		Update:           post,
 		EphemeralText:    message,
 		SkipSlackParsing: true,
 	})
@@ -828,6 +827,7 @@ func (p *Plugin) createReminderPost(rem *Reminder, announcement bool) (*model.Po
 	}
 	post := &model.Post{UserId: p.botUserID, ChannelId: rem.ChannelID, Type: reminderPostType, Message: reminderFallbackMessage(rem, announcement, mention)}
 	setReminderPostProps(post, rem, announcement)
+	setReminderAttachment(post, rem)
 	created, appErr := p.API.CreatePost(post)
 	if appErr != nil {
 		return nil, fmt.Errorf("create post: %s", appErr.Error())
@@ -891,64 +891,39 @@ func reminderSchedule(reminder *Reminder) string {
 	return strings.Join(lines, "\n")
 }
 
-func (p *Plugin) setReminderAttachment(post *model.Post, reminder *Reminder) {
-	pending := pendingUsers(reminder)
-	unacknowledged := unacknowledgedUsers(reminder)
-	status := fmt.Sprintf("**未対応 (%d):** %s\n**了解 (%d):** %s\n**対応済み (%d):** %s", len(unacknowledged), statusUserMentions(unacknowledged), len(reminder.Acknowledgements), statusAcknowledgementMentions(reminder.Acknowledgements), len(reminder.Completions), statusCompletionMentions(reminder.Completions))
+func hasReminderActions(reminder *Reminder) bool {
+	return reminder.DeletedAt == 0 && reminder.ActionToken != "" && len(pendingUsers(reminder)) > 0
+}
+
+func setReminderAttachment(post *model.Post, reminder *Reminder) {
+	post.DelProp(model.PostPropsAttachments)
+	if !hasReminderActions(reminder) {
+		return
+	}
 	actions := make([]*model.PostAction, 0, 2)
-	if len(pending) > 0 && reminder.ActionToken != "" && reminder.DeletedAt == 0 {
+	if len(unacknowledgedUsers(reminder)) > 0 {
 		actions = append(actions, &model.PostAction{
 			Id:    "acknowledge",
 			Type:  model.PostActionTypeButton,
-			Name:  "了解",
+			Name:  "Acknowledge",
 			Style: "primary",
 			Integration: &model.PostActionIntegration{
 				URL:     "/plugins/" + pluginID + "/api/v1/actions/acknowledge",
 				Context: map[string]any{"reminder_id": reminder.ID, "token": reminder.ActionToken},
 			},
 		})
-		actions = append(actions, &model.PostAction{
-			Id:    "complete",
-			Type:  model.PostActionTypeButton,
-			Name:  "対応済み",
-			Style: "success",
-			Integration: &model.PostActionIntegration{
-				URL:     "/plugins/" + pluginID + "/api/v1/actions/complete",
-				Context: map[string]any{"reminder_id": reminder.ID, "token": reminder.ActionToken},
-			},
-		})
 	}
-	post.DelProp(model.PostPropsAttachments)
-	model.ParseSlackAttachment(post, []*model.SlackAttachment{{Color: "#E7A23B", Text: status, Actions: actions}})
-}
-
-func statusUserMentions(users []ReminderUser) string {
-	if len(users) == 0 {
-		return "なし"
-	}
-	return userMentions(users)
-}
-
-func statusCompletionMentions(completions []Completion) string {
-	if len(completions) == 0 {
-		return "なし"
-	}
-	parts := make([]string, len(completions))
-	for i, completion := range completions {
-		parts[i] = "@" + completion.Username
-	}
-	return strings.Join(parts, " ")
-}
-
-func statusAcknowledgementMentions(acknowledgements []Acknowledgement) string {
-	if len(acknowledgements) == 0 {
-		return "なし"
-	}
-	parts := make([]string, len(acknowledgements))
-	for i, acknowledgement := range acknowledgements {
-		parts[i] = "@" + acknowledgement.Username
-	}
-	return strings.Join(parts, " ")
+	actions = append(actions, &model.PostAction{
+		Id:    "complete",
+		Type:  model.PostActionTypeButton,
+		Name:  "Mark as handled",
+		Style: "success",
+		Integration: &model.PostActionIntegration{
+			URL:     "/plugins/" + pluginID + "/api/v1/actions/complete",
+			Context: map[string]any{"reminder_id": reminder.ID, "token": reminder.ActionToken},
+		},
+	})
+	model.ParseSlackAttachment(post, []*model.SlackAttachment{{Color: "#E7A23B", Actions: actions}})
 }
 
 func reminderPostRecords(reminder *Reminder) []ReminderPost {
@@ -969,7 +944,7 @@ func (p *Plugin) updateAllReminderPosts(reminder *Reminder) {
 
 func (p *Plugin) updateReminderPost(reminderPost ReminderPost, reminder *Reminder) {
 	post, appErr := p.API.GetPost(reminderPost.ID)
-	if appErr != nil || post.UserId != p.botUserID || post.ChannelId != reminder.ChannelID {
+	if appErr != nil || post == nil || post.UserId != p.botUserID || post.ChannelId != reminder.ChannelID {
 		return
 	}
 	mention := "@" + reminder.Audience
@@ -982,8 +957,8 @@ func (p *Plugin) updateReminderPost(reminderPost ReminderPost, reminder *Reminde
 	}
 	post.Type = reminderPostType
 	post.Message = reminderFallbackMessage(reminder, reminderPost.Announcement, mention)
-	post.DelProp(model.PostPropsAttachments)
 	setReminderPostProps(post, reminder, reminderPost.Announcement)
+	setReminderAttachment(post, reminder)
 	if _, appErr := p.API.UpdatePost(post); appErr != nil {
 		p.API.LogError("update reminder post", "post_id", reminderPost.ID, "error", appErr.Error())
 	}
@@ -1004,7 +979,8 @@ func (p *Plugin) migrateReminderPosts() {
 		}
 		for _, record := range reminderPostRecords(reminder) {
 			post, appErr := p.API.GetPost(record.ID)
-			if appErr == nil && post != nil && post.Type == reminderPostType {
+			if appErr == nil && post != nil && post.Type == reminderPostType &&
+				(post.GetProps()[model.PostPropsAttachments] != nil || !hasReminderActions(reminder)) {
 				continue
 			}
 			p.updateReminderPost(record, reminder)
