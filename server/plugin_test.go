@@ -61,6 +61,30 @@ func TestPublicReminderHidesActionToken(t *testing.T) {
 	require.Equal(t, "private-token", reminder.ActionToken)
 }
 
+func TestReminderPostViewResolvesProfilesForExistingReminders(t *testing.T) {
+	api := &plugintest.API{}
+	p := &Plugin{}
+	p.SetAPI(api)
+	reminder := &Reminder{
+		ID: "reminder-id", CreatorID: "creator", ActionToken: "private-token",
+		TargetUsers: []ReminderUser{{ID: "target", Username: "tanaka"}},
+		Completions: []Completion{{UserID: "target", Username: "tanaka"}},
+	}
+	api.On("GetUsersByIds", mock.MatchedBy(func(ids []string) bool {
+		return len(ids) == 2 && ((ids[0] == "creator" && ids[1] == "target") || (ids[0] == "target" && ids[1] == "creator"))
+	})).Return([]*model.User{
+		{Id: "creator", Nickname: "Kai"},
+		{Id: "target", FirstName: "Hana", LastName: "Tanaka"},
+	}, nil).Once()
+
+	view := p.reminderPostView(reminder)
+
+	require.Empty(t, view.ActionToken)
+	require.Equal(t, "Kai", view.Profiles["creator"].Nickname)
+	require.Equal(t, reminderProfile{FirstName: "Hana", LastName: "Tanaka"}, view.Profiles["target"])
+	api.AssertExpectations(t)
+}
+
 func TestCompleteReminderRecordsTargetUser(t *testing.T) {
 	api := &plugintest.API{}
 	reminder := Reminder{

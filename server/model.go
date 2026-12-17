@@ -36,6 +36,17 @@ type ReminderUser struct {
 	Username string `json:"username"`
 }
 
+type reminderProfile struct {
+	Nickname  string `json:"nickname,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+	LastName  string `json:"last_name,omitempty"`
+}
+
+type reminderPostView struct {
+	*Reminder
+	Profiles map[string]reminderProfile `json:"profiles,omitempty"`
+}
+
 type Completion struct {
 	UserID      string `json:"user_id"`
 	Username    string `json:"username"`

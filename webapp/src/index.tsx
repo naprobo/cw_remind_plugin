@@ -10,8 +10,10 @@ type StoredRule = Rule & {fire_at: number; fired_at?: number};
 type ReminderUser = {id: string; username: string};
 type Completion = {user_id: string; username: string; completed_at: number};
 type Acknowledgement = {user_id: string; username: string; acknowledged_at: number};
+type ReminderProfile = {nickname?: string; first_name?: string; last_name?: string};
 type Reminder = {id: string; creator_id: string; creator_username: string; title: string; content: string; due_date: string; timezone: string; audience: string; usernames?: string[]; target_users?: ReminderUser[]; acknowledgements?: Acknowledgement[]; completions?: Completion[]; rules: StoredRule[]; created_at: number; updated_at?: number; deleted_at?: number};
 type ChannelUser = {id: string; username: string; display_name: string};
+type ReminderPostView = Reminder & {profiles?: Record<string, ReminderProfile>};
 type OpenData = {channelId: string} | null;
 type MattermostState = {entities?: {general?: {config?: {DefaultClientLocale?: string}}; users?: {currentUserId?: string; profiles?: Record<string, {locale?: string}>}}};
 type MattermostStore = {getState: () => MattermostState; subscribe: (listener: () => void) => () => void};
@@ -19,8 +21,8 @@ let openDialog: (channelId: string) => void = () => {};
 let readLocale: () => SupportedLocale = () => 'en';
 let readCurrentUserID: () => string = () => '';
 let subscribeToLocale: (listener: () => void) => () => void = () => () => {};
-const reminderCache = new Map<string, Reminder>();
-const reminderRequests = new Map<string, Promise<Reminder>>();
+const reminderCache = new Map<string, ReminderPostView>();
+const reminderRequests = new Map<string, Promise<ReminderPostView>>();
 
 const ChannelHeaderIcon = () => <img className='cw-channel-header-icon' src={`/plugins/${PLUGIN_ID}/public/duewatch-icon.png`} alt=''/>;
 
@@ -62,15 +64,24 @@ function formatReminderTime(epoch: number, locale: SupportedLocale, timezone: st
   }
 }
 
-async function fetchReminder(reminderId: string, fallbackError: string, force = false): Promise<Reminder> {
+function displayUserName(profile: ReminderProfile | undefined, username: string, id: string, locale: SupportedLocale): string {
+  const firstName = profile?.first_name?.trim();
+  const lastName = profile?.last_name?.trim();
+  const nameParts = locale === 'ja' || locale === 'zh-CN' ? [lastName, firstName] : [firstName, lastName];
+  const fullName = nameParts.filter(Boolean).join(' ');
+  return profile?.nickname?.trim() || fullName || username || id;
+}
+
+async function fetchReminder(reminderId: string, fallbackError: string, force = false): Promise<ReminderPostView> {
   if (!force && reminderCache.has(reminderId)) { return reminderCache.get(reminderId)!; }
   if (reminderRequests.has(reminderId)) { return reminderRequests.get(reminderId)!; }
   const request = (async () => {
     const response = await fetch(`/plugins/${PLUGIN_ID}/api/v1/reminders/${reminderId}`, {credentials: 'include', headers: requestHeaders()});
     const body = await readResponse(response);
     if (!response.ok) { throw new Error(body.error || fallbackError); }
-    reminderCache.set(reminderId, body as Reminder);
-    return body as Reminder;
+    const reminder = body as ReminderPostView;
+    reminderCache.set(reminderId, reminder);
+    return reminder;
   })();
   reminderRequests.set(reminderId, request);
   try {
@@ -83,7 +94,7 @@ async function fetchReminder(reminderId: string, fallbackError: string, force = 
 function ReminderCard({reminderId, announcement, revision}: {reminderId: string; announcement: boolean; revision?: number}) {
   const locale = useMattermostLocale();
   const text = getMessages(locale);
-  const [reminder, setReminder] = useState<Reminder | null>(() => reminderCache.get(reminderId) || null);
+  const [reminder, setReminder] = useState<ReminderPostView | null>(() => reminderCache.get(reminderId) || null);
   const [loading, setLoading] = useState(!reminderCache.has(reminderId));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -115,8 +126,9 @@ function ReminderCard({reminderId, announcement, revision}: {reminderId: string;
       const response = await fetch(`/plugins/${PLUGIN_ID}/api/v1/reminders/${reminderId}/${status}`, {method: 'POST', credentials: 'include', headers: requestHeaders()});
       const body = await readResponse(response);
       if (!response.ok) { throw new Error(body.error || text.statusSaveFailed); }
-      reminderCache.set(reminderId, body as Reminder);
-      setReminder(body as Reminder);
+      const updated = body as ReminderPostView;
+      reminderCache.set(reminderId, updated);
+      setReminder(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : text.statusSaveFailed);
     } finally {
@@ -135,11 +147,13 @@ function ReminderCard({reminderId, announcement, revision}: {reminderId: string;
   const isCompleted = completedIds.has(currentUserId);
   const isAcknowledged = acknowledgedIds.has(currentUserId);
   const canAct = isTarget && !isCompleted && !reminder.deleted_at;
-  const userList = (items: Array<{username: string}>) => items.length ? items.map((item) => `@${item.username}`).join(' ') : text.none;
+  const userName = (id: string, username: string) => displayUserName(reminder.profiles?.[id], username, id, locale);
+  const userList = (items: Array<ReminderUser | Acknowledgement | Completion>) =>
+    items.map((item) => userName('id' in item ? item.id : item.user_id, item.username)).join(', ') || text.none;
   return <div className={`cw-post-card ${reminder.deleted_at ? 'deleted' : ''}`} onClick={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()}>
     <div className='cw-post-heading'><h3>{reminder.title || text.legacyTitle}</h3>{reminder.deleted_at && <b>{text.deleted}</b>}</div>
     <pre>{reminder.content}</pre>
-    <div className='cw-post-meta'><span>{text.dueDate}: <strong>{reminder.due_date}</strong> ({reminder.timezone})</span><span>{text.creator}: @{reminder.creator_username}</span></div>
+    <div className='cw-post-meta'><span>{text.dueDate}: <strong>{reminder.due_date}</strong> ({reminder.timezone})</span><span>{text.creator}: {userName(reminder.creator_id, reminder.creator_username)}</span></div>
     {announcement && <div className='cw-post-schedule'><strong>{text.reminderTimes}</strong>{reminder.rules.map((rule, index) => <span key={`${rule.fire_at}-${index}`}>{formatReminderTime(rule.fire_at, locale, reminder.timezone)}</span>)}</div>}
     <div className='cw-post-status'><span><strong>{text.notHandled} ({unhandled.length}):</strong> {userList(unhandled)}</span><span><strong>{text.acknowledged} ({acknowledgements.length}):</strong> {userList(acknowledgements)}</span><span><strong>{text.handled} ({completions.length}):</strong> {userList(completions)}</span></div>
     {canAct && <div className='cw-post-actions'>{!isAcknowledged && <button type='button' disabled={saving} className='acknowledge' onClick={() => void updateStatus('acknowledge')}>{text.acknowledged}</button>}<button type='button' disabled={saving} className='complete' onClick={() => void updateStatus('complete')}>{text.handled}</button></div>}

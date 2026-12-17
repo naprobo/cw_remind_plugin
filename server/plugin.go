@@ -131,7 +131,7 @@ func (p *Plugin) handleGetReminder(w http.ResponseWriter, userID, reminderID str
 		writeError(w, http.StatusForbidden, err.Error())
 		return
 	}
-	_ = json.NewEncoder(w).Encode(publicReminder(reminder))
+	_ = json.NewEncoder(w).Encode(p.reminderPostView(reminder))
 }
 
 func (p *Plugin) handleAuthenticatedStatus(w http.ResponseWriter, userID, reminderID, status string) {
@@ -150,7 +150,7 @@ func (p *Plugin) handleAuthenticatedStatus(w http.ResponseWriter, userID, remind
 		return
 	}
 	p.updateAllReminderPosts(reminder)
-	_ = json.NewEncoder(w).Encode(publicReminder(reminder))
+	_ = json.NewEncoder(w).Encode(p.reminderPostView(reminder))
 }
 
 func (p *Plugin) handleCreateReminder(w http.ResponseWriter, r *http.Request, userID string) {
@@ -299,6 +299,43 @@ func publicReminder(reminder *Reminder) *Reminder {
 	copy := *reminder
 	copy.ActionToken = ""
 	return &copy
+}
+
+func (p *Plugin) reminderPostView(reminder *Reminder) reminderPostView {
+	view := reminderPostView{Reminder: publicReminder(reminder)}
+	ids := map[string]struct{}{}
+	ids[reminder.CreatorID] = struct{}{}
+	for _, user := range reminder.TargetUsers {
+		ids[user.ID] = struct{}{}
+	}
+	for _, user := range reminder.Acknowledgements {
+		ids[user.UserID] = struct{}{}
+	}
+	for _, user := range reminder.Completions {
+		ids[user.UserID] = struct{}{}
+	}
+	delete(ids, "")
+	if len(ids) == 0 {
+		return view
+	}
+	userIDs := make([]string, 0, len(ids))
+	for id := range ids {
+		userIDs = append(userIDs, id)
+	}
+	users, appErr := p.API.GetUsersByIds(userIDs)
+	if appErr != nil {
+		p.API.LogWarn("load reminder display names", "reminder_id", reminder.ID, "error", appErr.Error())
+		return view
+	}
+	view.Profiles = make(map[string]reminderProfile, len(users))
+	for _, user := range users {
+		view.Profiles[user.Id] = reminderProfile{
+			Nickname:  user.Nickname,
+			FirstName: user.FirstName,
+			LastName:  user.LastName,
+		}
+	}
+	return view
 }
 
 func (p *Plugin) handleStatusAction(w http.ResponseWriter, r *http.Request, status string) {
